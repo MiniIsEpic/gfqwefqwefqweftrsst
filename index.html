@@ -65,7 +65,7 @@ select.inp{cursor:pointer}
 .prev{width:100%;height:440px;border:1px solid var(--line);border-radius:8px;background:#fff;margin-top:14px}
 main.frm{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;margin:0;padding:0;display:flex;overflow:hidden}
 iframe.frame{display:block;flex:1;width:100%;height:100%;min-height:0;border:0;background:#fff}
-.wait-screen{position:fixed;inset:0;width:100vw;height:100dvh;display:flex;align-items:center;justify-content:center;background:var(--bg)}
+.wait-screen{position:fixed;inset:0;width:100vw;height:100dvh;display:flex;align-items:center;justify-content:center;background:#f0f4f9}
 .google-spinner{width:46px;height:46px;border-radius:50%;background:conic-gradient(#4285f4 0 25%,#34a853 25% 50%,#fbbc05 50% 75%,#ea4335 75% 100%);-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));animation:googleSpin .85s linear infinite}
 @keyframes googleSpin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.google-spinner{animation-duration:2.5s}}
@@ -104,7 +104,9 @@ function copyLink(text,b){
 function h(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e;}
 function clear(){while(app.firstChild)app.removeChild(app.firstChild);}
 function fail(e){console.error(e);}
-function btn(label,cls,fn){var b=h('button','btn '+(cls||''),label);b.onclick=function(){b.disabled=true;fn();};return b;}
+function btn(label,cls,fn){var b=h('button','btn '+(cls||''),label);b.onclick=function(){if(b.disabled)return;b.disabled=true;var done=function(){b.disabled=false;},r;try{r=fn();}catch(e){fail(e);done();return;}if(r&&r.then)r.then(done,done);else setTimeout(done,700);};return b;}
+var toastT=null;
+function toast(msg){var t=document.getElementById('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1a1a1a;color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.25)';document.body.appendChild(t);}t.textContent=msg;t.style.display='block';clearTimeout(toastT);toastT=setTimeout(function(){t.style.display='none';},4000);}
 function pname(id){var p=profs[id];return(p&&p.name)||'Guest';}
 function ago(t){if(!t)return'never';var s=Math.max(1,Math.round((Date.now()-t)/1000));if(s<60)return s+'s ago';if(s<3600)return Math.round(s/60)+'m ago';if(s<86400)return Math.round(s/3600)+'h ago';return Math.round(s/86400)+'d ago';}
 function sid(id){return'vs_'+String(id).replace(/[^A-Za-z0-9]/g,'').slice(0,16);}
@@ -115,7 +117,8 @@ function tz(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}c
 /* ---------- status ---------- */
 function live(id){var r=reqs[id]||{};return Date.now()-(r.seen||r.at||0)<STALE;}
 function status(id){var d=decs[id];if(d&&d.status==='denied')return'denied';if(!live(id))return'ended';return d?'live':'waiting';}
-function decide(id,s){logEv(s==='admitted'?'admit':s==='denied'?'deny':'reset',id);var ref=db.doc('decisions/'+id);(s==null?ref.delete():ref.set({status:s,at:Date.now()})).catch(fail);}
+function purge(ids){var now=Date.now(),ops=[];ids.forEach(function(i){ops.push({action:'set',collection:'decisions',id:i,data:{status:'denied',at:now}});ops.push({action:'delete',collection:'requests',id:i});ops.push({action:'delete',collection:'directives',id:i});});return db.batch(ops).catch(fail);}
+function decide(id,s){if(s==='denied'){var pp=purge([id]);logEv('deny',id);return pp;}var ref=db.doc('decisions/'+id),p=(s==null?ref.delete():ref.set({status:s,at:Date.now()})).catch(fail);logEv(s==='admitted'?'admit':s==='denied'?'deny':'reset',id);return p;}
 
 function curPage(){var x=location.hash;if(x.indexOf('#p-')===0)return x.slice(3);if(/^#[0-9]{6}$/.test(x)&&links[x.slice(1)])return links[x.slice(1)].page||'';return'';}
 function where(id){var r=reqs[id]||{},st=status(id);
@@ -200,9 +203,11 @@ function buildDash(){
   l.appendChild(h('h1',null,'Sessions'));D.meta=h('p','meta');l.appendChild(D.meta);
   var r=h('div','acts');
   D.all=h('button','btn solid','Admit all waiting');
-  D.all.onclick=function(){Object.keys(reqs).filter(function(i){return!decs[i]&&live(i);}).forEach(function(i){decide(i,'admitted');});};
+  D.all.onclick=function(){var ids=Object.keys(reqs).filter(function(i){return!decs[i]&&live(i);});if(!ids.length)return;var now=Date.now();db.batch(ids.map(function(i){return{action:'set',collection:'decisions',id:i,data:{status:'admitted',at:now}};})).catch(fail);ids.forEach(function(i){logEv('admit',i);});};
+  D.clr=h('button','btn','Clear denied');
+  D.clr.onclick=function(){var ids=Object.keys(decs).filter(function(i){return decs[i].status==='denied'&&(reqs[i]||dirs[i]);});if(!ids.length){toast('No denied sessions to clear');return;}purge(ids);toast('Cleared '+ids.length+' denied session'+(ids.length>1?'s':''));};
   var out=h('button','btn','Sign out');out.onclick=function(){user.logout().catch(fail).then(function(){isAdmin=false;authed=false;route();});};
-  r.appendChild(D.all);r.appendChild(out);bar.appendChild(l);bar.appendChild(r);app.appendChild(bar);
+  r.appendChild(D.all);r.appendChild(D.clr);r.appendChild(out);bar.appendChild(l);bar.appendChild(r);app.appendChild(bar);
 
   D.q=h('input','search');D.q.placeholder='Session, name, page, location, device, or status';D.q.value=q;
   D.q.oninput=function(){q=D.q.value;updateDash();};app.appendChild(D.q);
@@ -246,9 +251,9 @@ function updateDash(){
     var z=(r.tz||'').split('/');c=h('td');c.appendChild(h('span','id',(z[z.length-1]||'Unknown').replace(/_/g,' ')));c.appendChild(h('span','sub',z.length>1?z[0]:''));tr.appendChild(c);
     c=h('td');c.appendChild(h('span','id',ago(r.seen||r.at)));c.appendChild(h('span','sub','Requested '+ago(r.at)));tr.appendChild(c);
     c=h('td','end');
-    if(!d){c.appendChild(btn('Admit','solid',function(){decide(id,'admitted');}));c.appendChild(btn('Deny','red',function(){decide(id,'denied');}));}
-    else if(d.status==='admitted'){{var f=flowOf(id);if(f){var cb=btn(f.step>=f.n-1?'Finish':'Continue','solid',function(){advance(id);});cb.style.marginRight='6px';c.appendChild(cb);}c.appendChild(moveSel(id));}c.appendChild(btn('Revoke','red',function(){decide(id,'denied');}));}
-    else{c.appendChild(btn('Admit','solid',function(){decide(id,'admitted');}));c.appendChild(btn('Reset','',function(){decide(id,null);}));}
+    if(!d){c.appendChild(btn('Admit','solid',function(){return decide(id,'admitted');}));c.appendChild(btn('Deny','red',function(){return decide(id,'denied');}));}
+    else if(d.status==='admitted'){{var f=flowOf(id);if(f){var cb=btn(f.step>=f.n-1?'Finish':'Continue','solid',function(){advance(id);});cb.style.marginRight='6px';c.appendChild(cb);}c.appendChild(moveSel(id));}c.appendChild(btn('Revoke','red',function(){return decide(id,'denied');}));}
+    else{c.appendChild(btn('Admit','solid',function(){return decide(id,'admitted');}));c.appendChild(btn('Reset','',function(){return decide(id,null);}));}
     tr.appendChild(c);D.body.appendChild(tr);
   });
   D.none.style.display=rows.length?'none':'block';
@@ -312,6 +317,8 @@ async function renderLogin(){
   c.appendChild(form);c.appendChild(msg);c.appendChild(go);
 }
 
+var defNote='',defMsgEl=null;
+function setDefNote(t){defNote=t;if(defMsgEl&&defMsgEl.isConnected)defMsgEl.textContent=t;}
 function buildDashboard(){
   clear();app.className='wide';D={};app.appendChild(nav());
   var ids=Object.keys(reqs),cnt={live:0,waiting:0,denied:0,ended:0},dev={Desktop:0,Mobile:0,Tablet:0};
@@ -326,8 +333,11 @@ function buildDashboard(){
   var ds=h('select','inp'),none=h('option',null,'No default page');none.value='';ds.appendChild(none);
   Object.keys(pages).sort(function(a,b){return(pages[a].title||a).localeCompare(pages[b].title||b);}).forEach(function(k){var op=h('option',null,pages[k].title||k);op.value=k;ds.appendChild(op);});
   ds.value=siteConfig.defaultPage||'';df.appendChild(ds);def.bd.appendChild(df);
-  var saveDef=h('button','btn solid','Save default page'),defMsg=h('span','meta');defMsg.style.marginLeft='12px';
-  saveDef.onclick=async function(){saveDef.disabled=true;defMsg.textContent='Saving…';try{siteConfig.defaultPage=ds.value;await db.doc('settings/site').set({defaultPage:ds.value,updated:Date.now()});defMsg.textContent='Saved';}catch(e){defMsg.textContent='Could not save setting';fail(e);}saveDef.disabled=false;};
+  var saveDef=h('button','btn solid','Save default page'),defMsg=h('span','meta');defMsg.style.marginLeft='12px';defMsg.textContent=defNote;defMsgEl=defMsg;
+  saveDef.onclick=function(){
+    var v=ds.value;setDefNote('Saving…');
+    db.doc('settings/site').set({defaultPage:v,updated:Date.now()}).then(function(){setDefNote('Saved ✓');setTimeout(function(){if(defNote==='Saved ✓')setDefNote('');},2500);},function(e){setDefNote('Could not save — '+(e&&e.message||'try again'));fail(e);});
+  };
   def.bd.appendChild(saveDef);def.bd.appendChild(defMsg);app.appendChild(def);
 
   var p1=panel('Visitor activity','Events across the last 24 hours');
@@ -617,23 +627,52 @@ function makeDb(){
       if(l.max)docs=docs.slice(0,l.max);l.next({docs:docs});
     }
   }catch(e){if(l.error)l.error(e);}});}
-  var refreshBusy=false;
-  async function refresh(){if(refreshBusy)return;refreshBusy=true;try{var snap=await apiCall({action:'snapshot'});var sig=JSON.stringify(snap);if(sig!==last){last=sig;notify(snap);}}catch(e){listeners.forEach(function(l){if(l.error)l.error(e);});}finally{refreshBusy=false;}}
-  function addListener(l){listeners.push(l);refresh();if(!timer)timer=setInterval(refresh,3500);return function(){listeners=listeners.filter(function(x){return x!==l;});if(!listeners.length&&timer){clearInterval(timer);timer=null;}};}
-  function doc(path){return{
+  var current=null,epoch=0,pending=0,refreshBusy=false,again=false,chain=Promise.resolve();
+  function apply(snap){current=snap;var sig=JSON.stringify(snap);if(sig!==last){last=sig;notify(snap);}}
+  async function refresh(){
+    if(refreshBusy){again=true;return;}
+    refreshBusy=true;var e0=epoch;
+    try{
+      var snap=await apiCall({action:'snapshot'});
+      if(pending===0&&epoch===e0)apply(snap);else if(pending===0)again=true; /* else: a write is in flight; its completion triggers a fresh refresh */
+    }catch(e){listeners.forEach(function(l){if(l.error)l.error(e);});}
+    finally{refreshBusy=false;if(again){again=false;setTimeout(refresh,0);}}
+  }
+  function addListener(l){listeners.push(l);if(current)try{notify1(l,current);}catch(e){}else refresh();if(!timer)timer=setInterval(refresh,(apiInit&&apiInit.admin)?3500:2000);return function(){listeners=listeners.filter(function(x){return x!==l;});if(!listeners.length&&timer){clearInterval(timer);timer=null;}};}
+  function notify1(l,snap){var one=listeners;listeners=[l];notify(snap);listeners=one;}
+  /* show the change immediately, before the server answers */
+  function local(op){
+    if(!current||op.collection==='events'||(op.collection==='requests'&&!(apiInit&&apiInit.admin)))return;
+    var col=Object.assign({},current.collections[op.collection]||{});
+    if(op.action==='delete')delete col[op.id];
+    else if(op.action==='update'){if(!col[op.id])return;col[op.id]=Object.assign({},col[op.id],op.data||{});}
+    else col[op.id]=op.data||{};
+    current.collections[op.collection]=col;epoch++;last=JSON.stringify(current);notify(current);
+  }
+  /* important writes go one-at-a-time; heartbeats/events use their own lane so they never block a click */
+  function write(payload,ops){
+    var lowPri=payload.collection==='events'||payload.collection==='requests';
+    if(lowPri)return apiCall(payload);
+    ops.forEach(local);pending++;
+    var p=chain.then(function(){return apiCall(payload);});
+    chain=p.catch(function(){});
+    return p.then(function(r){pending--;epoch++;if(!pending)refresh();return r;},function(e){pending--;epoch++;toast(/Admin access/.test(e.message)?'Session expired — sign in again':'Could not save: '+(e.message||'try again'));if(!pending)refresh();throw e;});
+  }
+  function doc(path){var c=path.split('/')[0],i=path.split('/')[1];return{
     get:async function(){var r=await apiCall({action:'get',path:path});return{exists:r.exists,data:function(){return r.data;}};},
-    set:function(data){return apiCall({action:'set',collection:path.split('/')[0],id:path.split('/')[1],data:data}).then(function(r){last='';refresh();return r;});},
-    update:function(data){return apiCall({action:'update',collection:path.split('/')[0],id:path.split('/')[1],data:data}).then(function(r){last='';refresh();return r;});},
-    delete:function(){return apiCall({action:'delete',collection:path.split('/')[0],id:path.split('/')[1]}).then(function(r){last='';refresh();return r;});},
+    set:function(data){return write({action:'set',collection:c,id:i,data:data},[{action:'set',collection:c,id:i,data:data}]);},
+    update:function(data){return write({action:'update',collection:c,id:i,data:data},[{action:'update',collection:c,id:i,data:data}]);},
+    delete:function(){return write({action:'delete',collection:c,id:i},[{action:'delete',collection:c,id:i}]);},
     onSnapshot:function(next,error){return addListener({kind:'doc',path:path,next:next,error:error});}
   };}
   function collection(name,order,direction,max){return{
     onSnapshot:function(next,error){return addListener({kind:'collection',name:name,order:order,direction:direction,max:max,next:next,error:error});},
     orderBy:function(field,dir){return collection(name,field,dir||'asc',max);},
     limit:function(n){return collection(name,order,direction,n);},
-    add:function(data){return apiCall({action:'add',collection:name,data:data}).then(function(r){last='';refresh();return{id:r.id};});}
+    add:function(data){return write({action:'add',collection:name,data:data},[]).then(function(r){return{id:r.id};});}
   };}
-  return{init:function(){return apiCall({action:'init'});},doc:doc,collection:function(n){return collection(n,null,'asc',0);}};
+  function batch(ops){return write({action:'batch',ops:ops},ops);}
+  return{init:function(){return apiCall({action:'init'});},batch:batch,doc:doc,collection:function(n){return collection(n,null,'asc',0);}};
 }
 var apiInit=null,user={
   me:async function(){if(!apiInit)apiInit=await db.init();return{id:apiInit.sid,name:'Guest'};},
