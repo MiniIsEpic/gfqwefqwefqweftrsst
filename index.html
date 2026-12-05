@@ -63,9 +63,12 @@ select.inp{cursor:pointer}
 @media (max-width:640px){.grid3{grid-template-columns:1fr}}
 .err{color:var(--red);margin:0 0 12px;min-height:0}
 .prev{width:100%;height:440px;border:1px solid var(--line);border-radius:8px;background:#fff;margin-top:14px}
-main.frm{max-width:none;padding:0;display:flex;flex-direction:column;height:calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
-.ptop{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line);font-size:12px}
-iframe.frame{flex:1;width:100%;border:0;background:#fff}
+main.frm{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;margin:0;padding:0;display:flex;overflow:hidden}
+iframe.frame{display:block;flex:1;width:100%;height:100%;min-height:0;border:0;background:#fff}
+.wait-screen{position:fixed;inset:0;width:100vw;height:100dvh;display:flex;align-items:center;justify-content:center;background:var(--bg)}
+.google-spinner{width:46px;height:46px;border-radius:50%;background:conic-gradient(#4285f4 0 25%,#34a853 25% 50%,#fbbc05 50% 75%,#ea4335 75% 100%);-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));animation:googleSpin .85s linear infinite}
+@keyframes googleSpin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.google-spinner{animation-duration:2.5s}}
 .inp.mv{width:150px;height:30px;font-size:12px;padding:0 8px;margin-right:6px;display:inline-block;vertical-align:middle}
 .srow{display:grid;grid-template-columns:22px 1fr 110px auto;gap:8px;align-items:center;margin-bottom:8px}
 .sidx{color:var(--mute);text-align:center}
@@ -89,7 +92,7 @@ var app=document.getElementById('app');
 var db=null,user=null,me=null,isAdmin=false,authed=false,subbed=false;
 var reqs={},decs={},profs={},filter='all',q='',myDec=null,requested=false,beating=false,D={};
 var STALE=150000;
-var BASE=window.location.origin,pages={},pagesLoaded=false,view='dash',ed=null,wfs={},dirs={},fed=null,busy={},evs=[],fails=0,lockUntil=0,links={},linksLoaded=false,lsel='',lsx={};
+var BASE=window.location.origin,pages={},pagesLoaded=false,view='dash',ed=null,wfs={},dirs={},fed=null,busy={},evs=[],fails=0,lockUntil=0,links={},linksLoaded=false,lsel='',lsx={},siteConfig={defaultPage:''},configLoaded=false,requesting=false;
 function slugify(x){return String(x).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,40);}
 function plink(slug){return BASE+'#p-'+slug;}
 function frame(html,cls){var f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts allow-forms allow-popups');f.srcdoc=html;f.className=cls;return f;}
@@ -131,30 +134,27 @@ async function beat(first){
 }
 function startBeat(){if(beating)return;beating=true;setInterval(function(){beat(false).catch(fail);},60000);}
 
+function ensureAdmissionRequest(){
+  if(requested||requesting||!me||!db||isAdmin)return;
+  requesting=true;requested=true;startBeat();
+  beat(true).then(function(){logEv('request');try{localStorage.setItem('req','1');}catch(e){}}).catch(function(e){fail(e);requested=false;}).then(function(){requesting=false;});
+}
 function renderVisitor(){
-  clear();app.className='narrow';
   var st=myDec&&myDec.status;
-  var c=h('div','card');
   if(st==='admitted'){
-    c.appendChild(h('div','lbl','Access granted'));c.appendChild(h('h1',null,'Welcome in'));
+    var target=curPage()||siteConfig.defaultPage;
+    if(target&&pages[target]){location.hash='#p-'+target;return;}
+    clear();app.className='narrow';var c=h('div','card');c.appendChild(h('div','lbl','Access granted'));c.appendChild(h('h1',null,'Welcome in'));
     var ks=Object.keys(pages);
     if(!ks.length)c.appendChild(h('p',null,'No pages have been published yet.'));
     else{c.appendChild(h('p',null,'Pick a page to open.'));ks.forEach(function(k){var a=h('a','id',pages[k].title||k);a.href='#p-'+k;a.style.padding='6px 0';a.style.color='var(--text)';a.style.maxWidth='none';c.appendChild(a);});}
-  }else if(st==='denied'){
-    c.appendChild(h('div','lbl','Access declined'));c.appendChild(h('h1',null,'Not admitted'));
-    c.appendChild(h('p',null,'The admin has not admitted this session.'));
-  }else if(requested){
-    c.appendChild(h('div','lbl','Request sent'));c.appendChild(h('h1',null,'Waiting for approval'));
-    c.appendChild(h('p',null,'Keep this tab open. It updates the moment the admin decides.'));
-    c.appendChild(h('span','pill s-waiting','Waiting'));
-  }else{
-    c.appendChild(h('div','lbl','Private page'));c.appendChild(h('h1',null,'Request access'));
-    c.appendChild(h('p',null,'An admin has to admit this session before you can continue.'));
-    c.appendChild(btn('Request access','solid lg',function(){
-      beat(true).then(function(){requested=true;logEv('request');try{localStorage.setItem('req','1');}catch(e){}startBeat();renderVisitor();}).catch(function(e){fail(e);renderVisitor();});}));
+    app.appendChild(c);return;
   }
-  app.appendChild(c);
-  var f=h('div','foot');var a=h('a',null,'Admin');a.href='#admin';f.appendChild(a);app.appendChild(f);
+  if(st==='denied'){
+    clear();app.className='narrow';var denied=h('div','card');denied.appendChild(h('div','lbl','Access declined'));denied.appendChild(h('h1',null,'Not admitted'));denied.appendChild(h('p',null,'The admin has not admitted this session.'));app.appendChild(denied);return;
+  }
+  ensureAdmissionRequest();
+  clear();app.className='';var wait=h('div','wait-screen');wait.setAttribute('role','status');wait.setAttribute('aria-label','Waiting for access approval');wait.appendChild(h('div','google-spinner'));app.appendChild(wait);
 }
 
 /* ---------- admin login ---------- */
@@ -320,6 +320,15 @@ function buildDashboard(){
   evs.forEach(function(e){if(e.t>=start&&e.t<=now+H){b[Math.min(23,Math.floor((e.t-start)/H))]++;tot++;}});
   var bar=h('div','bar'),l=h('div');l.appendChild(h('h1',null,'Dashboard'));l.appendChild(h('p','meta','Live overview of sessions and activity'));bar.appendChild(l);app.appendChild(bar);
   var tl=h('div','tiles');[['Total sessions',ids.length],['Active now',cnt.live],['Waiting',cnt.waiting],['Events (24h)',tot]].forEach(function(x){var d=h('div','tile');d.appendChild(h('b',null,String(x[1])));d.appendChild(h('span',null,x[0]));tl.appendChild(d);});app.appendChild(tl);
+
+  var def=panel('Default visitor page','The page people see when they open your main website URL');
+  var df=h('div','field'),lab=h('label',null,'Send visitors to');df.appendChild(lab);
+  var ds=h('select','inp'),none=h('option',null,'No default page');none.value='';ds.appendChild(none);
+  Object.keys(pages).sort(function(a,b){return(pages[a].title||a).localeCompare(pages[b].title||b);}).forEach(function(k){var op=h('option',null,pages[k].title||k);op.value=k;ds.appendChild(op);});
+  ds.value=siteConfig.defaultPage||'';df.appendChild(ds);def.bd.appendChild(df);
+  var saveDef=h('button','btn solid','Save default page'),defMsg=h('span','meta');defMsg.style.marginLeft='12px';
+  saveDef.onclick=async function(){saveDef.disabled=true;defMsg.textContent='Saving…';try{siteConfig.defaultPage=ds.value;await db.doc('settings/site').set({defaultPage:ds.value,updated:Date.now()});defMsg.textContent='Saved';}catch(e){defMsg.textContent='Could not save setting';fail(e);}saveDef.disabled=false;};
+  def.bd.appendChild(saveDef);def.bd.appendChild(defMsg);app.appendChild(def);
 
   var p1=panel('Visitor activity','Events across the last 24 hours');
   var W=760,HH=220,L=36,R=12,T=16,B=30,pw=W-L-R,ph=HH-T-B,max=Math.ceil(Math.max(4,Math.max.apply(null,b))/4)*4;
@@ -578,12 +587,13 @@ function renderPage(slug){
   var ok=isAdmin||p.access==='open'||(myDec&&myDec.status==='admitted');
   if(!ok){renderVisitor();return;}
   clear();app.className='frm';
-  var top=h('div','ptop');top.appendChild(h('b',null,p.title||slug));var a=h('a',null,'Back');a.href='#';top.appendChild(a);
-  app.appendChild(top);app.appendChild(frame(p.html||'','frame'));
+  app.appendChild(frame(p.html||'','frame'));
 }
 
 function route(){
   var hs=location.hash;
+  if(!hs&&(!pagesLoaded||!configLoaded)){clear();app.className='narrow';app.appendChild(h('p','meta','Loading…'));return;}
+  if(!hs&&siteConfig.defaultPage&&pages[siteConfig.defaultPage]){location.hash='#p-'+siteConfig.defaultPage;return;}
   if(hs==='#admin'){
     if(authed&&isAdmin){subAdmin();if(view==='pages')buildPages();else if(view==='edit'&&ed)buildEditor();else if(view==='flows')buildFlows();else if(view==='fedit'&&fed)buildFlowEditor();else if(view==='dash')buildDashboard();else if(view==='links')buildLinks();else{view='sessions';buildDash();updateDash();}}
     else renderLogin();
@@ -642,7 +652,8 @@ async function init(){
   db.doc('decisions/'+me.id).onSnapshot(function(s){myDec=s.exists?s.data():null;if(location.hash!=='#admin')route();},fail);
   var loadedAt=Date.now(),lastDir=0;
   db.doc('directives/'+me.id).onSnapshot(function(sn){var d=sn.exists?sn.data():null;if(!d||!d.at||d.at<=lastDir)return;lastDir=d.at;if((isAdmin&&location.hash==='#admin')||d.at<loadedAt-30000)return;var to=d.page?'#p-'+d.page:'#';if(location.hash!==to)location.hash=to;},fail);
-  db.collection('pages').onSnapshot(function(sn){pages={};sn.docs.forEach(function(d){pages[d.id]=d.data()||{};});pagesLoaded=true;if(location.hash==='#admin'){if(authed&&isAdmin&&view==='pages')buildPages();}else route();},fail);
+  db.collection('pages').onSnapshot(function(sn){pages={};sn.docs.forEach(function(d){pages[d.id]=d.data()||{};});pagesLoaded=true;if(location.hash==='#admin'){if(authed&&isAdmin&&view==='pages')buildPages();else if(authed&&isAdmin&&view==='dash')buildDashboard();}else route();},fail);
+  db.doc('settings/site').onSnapshot(function(sn){siteConfig=sn.exists?(sn.data()||{defaultPage:''}):{defaultPage:''};configLoaded=true;if(location.hash==='#admin'){if(authed&&isAdmin&&view==='dash')buildDashboard();}else route();},fail);
   db.collection('links').onSnapshot(function(sn){links={};sn.docs.forEach(function(d){links[d.id]=d.data()||{};});linksLoaded=true;if(location.hash==='#admin'){if(authed&&isAdmin&&view==='links')buildLinks();}else route();},fail);
   window.addEventListener('hashchange',route);
   window.addEventListener('hashchange',function(){if(location.hash!=='#admin'){logEv('view',null,{page:curPage()});if(requested)beat(false).catch(fail);}});
