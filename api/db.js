@@ -13,6 +13,17 @@ import { get, put } from '@vercel/blob';
     so existing pages/links/workflows are migrated automatically.
 */
 
+/*
+  DATABASE: if an Upstash Redis integration is connected to the Vercel project
+  (env KV_REST_API_URL + KV_REST_API_TOKEN, or UPSTASH_REDIS_REST_URL/_TOKEN) the app
+  stores everything in Redis: instant, strongly consistent, no read-modify-write races.
+  Your existing Blob data is copied into Redis automatically, once.
+  Without Redis it falls back to Vercel Blob (slower, can serve stale data).
+*/
+const REDIS_URL = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
+const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const useRedis = !!(REDIS_URL && REDIS_TOKEN);
+const rkey = (n) => `access:${n}`;
 const LEGACY_PATH = 'access-app/state.json';
 const shardPath = (n) => `access-app/v2/${n}.json`;
 const COLLECTIONS = new Set(['requests','decisions','directives','pages','links','workflows','events','profiles','settings']);
@@ -36,8 +47,10 @@ function parseCookies(header = '') {
   return out;
 }
 
+// SameSite=None; Secure; Partitioned lets the cookie work when this site is embedded
+// in an iframe (e.g. Google Sites). Plain http (local dev) falls back to Lax.
 function cookie(name, value, secure, maxAge) {
-  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
+  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; Max-Age=${maxAge}${secure ? '; SameSite=None; Secure; Partitioned' : '; SameSite=Lax'}`;
 }
 
 function send(res, status, data, extra = {}) {
@@ -56,7 +69,16 @@ async function getLegacy() {
   return legacyCache;
 }
 
-async function readCol(name) {
+async function readBlobShard(name) {
+  if (!process.env.BLOB_STORE_ID && !process.env.BLOB_READ_WRITE_TOKEN) throw new Error('Connect a Private Vercel Blob store to this project first.');
+  const blob = await get(shardPath(name), { access: 'private', useCache: false });
+  if (blob) return JSON.parse(await new Response(blob.stream).text());
+  const legacy = await getLegacy();
+  const old = legacy && legacy.collections && legacy.collections[name];
+  return old ? { ...old } : {};
+}
+
+async function blobReadCol(name) {
   if (!process.env.VERCEL) {
     try { return JSON.parse(await fs.readFile(path.join('/tmp', `access-vercel-${name}.json`), 'utf8')); }
     catch { return {}; }
@@ -90,19 +112,119 @@ function enqueue(key, fn) {
 
 // Read-modify-write one collection. `ids` = documents we touched; after writing we
 // read back and retry if another instance overwrote them (cheap insurance).
-function mutateCol(name, ids, fn) {
+function blobMutate(name, ids, fn) {
   return enqueue(name, async () => {
     let out;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const col = await readCol(name);
+      const col = await blobReadCol(name);
       out = await fn(col);
       await writeCol(name, col);
       if (!ids.length) return out;
-      const check = await readCol(name);
+      const check = await blobReadCol(name);
       if (ids.every((id) => JSON.stringify(check[id]) === JSON.stringify(col[id]))) return out;
     }
     return out;
   });
+}
+
+/* ---------------- redis ---------------- */
+
+async function redis(cmds) {
+  const r = await fetch(REDIS_URL + '/pipeline', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + REDIS_TOKEN, 'Content-Type': 'application/json' },
+    body: JSON.stringify(cmds)
+  });
+  const j = await r.json().catch(() => null);
+  if (!r.ok || !Array.isArray(j)) throw new Error((j && j.error) || ('Database error ' + r.status));
+  return j.map((x) => { if (x && x.error) throw new Error(x.error); return x.result; });
+}
+
+function pairsToObj(flat) {
+  const out = {};
+  if (Array.isArray(flat)) {
+    for (let i = 0; i + 1 < flat.length; i += 2) { try { out[flat[i]] = JSON.parse(flat[i + 1]); } catch {} }
+  } else if (flat && typeof flat === 'object') {
+    for (const [k, v] of Object.entries(flat)) { try { out[k] = JSON.parse(v); } catch {} }
+  }
+  return out;
+}
+
+let migrating = null;
+function ensureMigrated() {
+  if (!useRedis) return Promise.resolve();
+  if (migrating) return migrating;
+  migrating = (async () => {
+    const [done] = await redis([['GET', 'access:migrated']]);
+    if (done) return;
+    const blobOk = !!process.env.VERCEL && !!(process.env.BLOB_STORE_ID || process.env.BLOB_READ_WRITE_TOKEN);
+    if (blobOk) {
+      const [lock] = await redis([['SET', 'access:migrate-lock', '1', 'NX', 'EX', '120']]);
+      if (lock !== 'OK') return; // another instance is migrating
+      const cmds = [];
+      for (const name of ['pages', 'links', 'workflows', 'decisions', 'directives', 'settings', 'profiles']) {
+        const col = await readBlobShard(name);
+        for (const [id, doc] of Object.entries(col)) cmds.push(['HSETNX', rkey(name), id, JSON.stringify(doc)]);
+      }
+      for (let i = 0; i < cmds.length; i += 200) await redis(cmds.slice(i, i + 200));
+    }
+    await redis([['SET', 'access:migrated', '1'], ['INCR', 'access:ver'], ['INCR', 'access:aver']]);
+  })().catch((e) => { migrating = null; throw e; });
+  return migrating;
+}
+
+async function redisReadCol(name) {
+  const [flat] = await redis([['HGETALL', rkey(name)]]);
+  return pairsToObj(flat);
+}
+
+async function redisMutate(name, ids, fn) {
+  const key = rkey(name);
+  const col = {};
+  const uniq = [...new Set(ids)];
+  if (uniq.length) {
+    const [vals] = await redis([['HMGET', key, ...uniq]]);
+    uniq.forEach((id, i) => { if (vals[i] != null) { try { col[id] = JSON.parse(vals[i]); } catch {} } });
+  }
+  const before = {};
+  for (const k of Object.keys(col)) before[k] = JSON.stringify(col[k]);
+
+  const out = await fn(col);
+
+  const cmds = [], setArgs = [];
+  for (const k of Object.keys(col)) { const j = JSON.stringify(col[k]); if (before[k] !== j) setArgs.push(k, j); }
+  if (setArgs.length) cmds.push(['HSET', key, ...setArgs]);
+  const del = Object.keys(before).filter((k) => !(k in col));
+  if (del.length) cmds.push(['HDEL', key, ...del]);
+  if (cmds.length) {
+    cmds.push(['INCR', 'access:aver']);
+    if (name !== 'events' && name !== 'requests') cmds.push(['INCR', 'access:ver']);
+    await redis(cmds);
+  }
+  if (name === 'events' && Math.random() < 0.03) await trimEventsRedis();
+  return out;
+}
+
+async function trimEventsRedis() {
+  const col = await redisReadCol('events');
+  const keys = Object.keys(col);
+  const cutoff = Date.now() - EVENT_MAX_AGE;
+  const drop = new Set(keys.filter((k) => (col[k].t || 0) < cutoff));
+  const rest = keys.filter((k) => !drop.has(k));
+  if (rest.length > EVENT_CAP) {
+    rest.sort((a, b) => (col[a].t || 0) - (col[b].t || 0));
+    rest.slice(0, rest.length - EVENT_KEEP).forEach((k) => drop.add(k));
+  }
+  const arr = [...drop];
+  for (let i = 0; i < arr.length; i += 200) await redis([['HDEL', rkey('events'), ...arr.slice(i, i + 200)]]);
+}
+
+/* ---- storage dispatch ---- */
+const readCol = (name) => (useRedis ? redisReadCol(name) : blobReadCol(name));
+const mutateCol = (name, ids, fn) => (useRedis ? redisMutate(name, ids, fn) : blobMutate(name, ids, fn));
+async function readDoc(name, id) {
+  if (useRedis) { const [v] = await redis([['HGET', rkey(name), id]]); try { return v ? JSON.parse(v) : undefined; } catch { return undefined; } }
+  return (await blobReadCol(name))[id];
 }
 
 /* ---------------- auth ---------------- */
@@ -137,9 +259,11 @@ function isAdmin(token) {
 
 function ownSession(req, res) {
   const cookies = parseCookies(req.headers.cookie || '');
+  const okSid = (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{20,80}$/.test(x);
   let sid = cookies[COOKIE_SID];
-  if (!sid || !/^[A-Za-z0-9_-]{20,80}$/.test(sid)) {
-    sid = randomId(24);
+  if (!okSid(sid)) {
+    const hdr = String(req.headers['x-access-sid'] || '');
+    sid = okSid(hdr) ? hdr : randomId(24);
     res.setHeader('Set-Cookie', [cookie(COOKIE_SID, sid, !!process.env.VERCEL, 31536000)]);
   }
   return { sid, adminToken: cookies[COOKIE_ADMIN] || '' };
@@ -155,7 +279,14 @@ function splitPath(p) {
   return s;
 }
 
-async function snapshot(sid, admin) {
+async function snapshot(sid, admin, clientVer) {
+  let ver;
+  if (useRedis) {
+    const [v] = await redis([['GET', admin ? 'access:aver' : 'access:ver']]);
+    ver = String(v || '0');
+    if (clientVer !== undefined && clientVer !== null && String(clientVer) === ver) return { unchanged: true, ver };
+  }
+
   if (admin) {
     const names = [...COLLECTIONS];
     const cols = await Promise.all(names.map(readCol));
@@ -168,22 +299,22 @@ async function snapshot(sid, admin) {
       for (const k of ek.slice(0, ADMIN_EVENTS_IN_SNAPSHOT)) trimmed[k] = out.events[k];
       out.events = trimmed;
     }
-    return { collections: out, admin: true };
+    return { collections: out, admin: true, ver };
   }
 
-  const [pages, links, decisions, directives, settings] = await Promise.all(
-    ['pages', 'links', 'decisions', 'directives', 'settings'].map(readCol)
-  );
-  const admitted = decisions[sid] && decisions[sid].status === 'admitted';
+  const [pages, links, myDecision, myDirective, site] = await Promise.all([
+    readCol('pages'), readCol('links'), readDoc('decisions', sid), readDoc('directives', sid), readDoc('settings', 'site')
+  ]);
+  const admitted = myDecision && myDecision.status === 'admitted';
   const out = { pages: {}, links, decisions: {}, directives: {}, settings: { site: { defaultPage: '' } }, requests: {} };
 
   for (const [id, doc] of Object.entries(pages)) {
     out.pages[id] = doc.access !== 'open' && !admitted ? { ...doc, html: '' } : doc;
   }
-  if (decisions[sid]) out.decisions[sid] = decisions[sid];
-  if (directives[sid]) out.directives[sid] = directives[sid];
-  if (settings.site) out.settings.site = { defaultPage: String(settings.site.defaultPage || '').slice(0, 100) };
-  return { collections: out, admin: false };
+  if (myDecision) out.decisions[sid] = myDecision;
+  if (myDirective) out.directives[sid] = myDirective;
+  if (site) out.settings.site = { defaultPage: String(site.defaultPage || '').slice(0, 100) };
+  return { collections: out, admin: false, ver };
 }
 
 async function readBody(req) {
@@ -225,12 +356,13 @@ export default async function handler(req, res) {
     const admin = isAdmin(adminToken);
     const action = body.action;
     const secure = !!process.env.VERCEL;
+    if (useRedis && !['init', 'adminLogin', 'logout', 'adminSetup'].includes(action)) await ensureMigrated();
 
     if (action === 'init') {
       return send(res, 200, { sid, admin, adminConfigured: !!(process.env.ACCESS_ADMIN_USERNAME && process.env.ACCESS_ADMIN_PASSWORD) });
     }
 
-    if (action === 'snapshot') return send(res, 200, await snapshot(sid, admin));
+    if (action === 'snapshot') return send(res, 200, await snapshot(sid, admin, body.ver));
 
     if (action === 'adminSetup') {
       return send(res, 410, { error: 'Admin setup is disabled. Configure ACCESS_ADMIN_USERNAME and ACCESS_ADMIN_PASSWORD in Vercel Environment Variables.' });
@@ -261,13 +393,12 @@ export default async function handler(req, res) {
       const allowedSelf = (collection === 'decisions' || collection === 'directives' || collection === 'requests') && id === sid;
 
       if (admin || allowedSelf) {
-        const col = await readCol(collection);
-        return send(res, 200, { exists: !!col[id], data: col[id] || null });
+        const d = await readDoc(collection, id);
+        return send(res, 200, { exists: !!d, data: d || null });
       }
       if (collection === 'pages') {
-        const [pages, decisions] = await Promise.all([readCol('pages'), readCol('decisions')]);
-        const p = pages[id];
-        if (p && (p.access === 'open' || (decisions[sid] && decisions[sid].status === 'admitted'))) return send(res, 200, { exists: true, data: p });
+        const [p, dec] = await Promise.all([readDoc('pages', id), readDoc('decisions', sid)]);
+        if (p && (p.access === 'open' || (dec && dec.status === 'admitted'))) return send(res, 200, { exists: true, data: p });
       }
       return send(res, 403, { error: 'Not allowed.' });
     }
@@ -310,8 +441,8 @@ export default async function handler(req, res) {
         if (v.browser !== undefined) clean.browser = String(v.browser || '').slice(0, 40);
         if (v.tz !== undefined) clean.tz = String(v.tz || '').slice(0, 100);
 
-        const decs = await readCol('decisions');
-        if (decs[sid] && decs[sid].status === 'denied') return send(res, 200, { ok: true, id });
+        const myDec = await readDoc('decisions', sid);
+        if (myDec && myDec.status === 'denied') return send(res, 200, { ok: true, id });
 
         await mutateCol('requests', [sid], (col) => {
           const prev = col[sid] || {};
