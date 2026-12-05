@@ -94,7 +94,30 @@ var reqs={},decs={},profs={},filter='all',q='',myDec=null,requested=false,beatin
 var STALE=150000;
 var BASE=window.location.origin,pages={},pagesLoaded=false,view='dash',ed=null,wfs={},dirs={},fed=null,busy={},evs=[],fails=0,lockUntil=0,links={},linksLoaded=false,lsel='',lsx={},siteConfig={defaultPage:''},configLoaded=false,requesting=false;
 function slugify(x){return String(x).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,40);}
-function plink(slug){return BASE+'#p-'+slug;}
+function pagePath(slug){return '/p/'+encodeURIComponent(slug);}
+function homePath(){return '/';}
+function adminPath(){return '/admin';}
+function plink(slug){return BASE+pagePath(slug);}
+/* Real-URL router: paths like /p/<slug>, /admin and /<6-digit code> replace the old #hash scheme.
+   A vercel.json rewrite serves this same index.html for every one of those paths. */
+function currentRoute(){
+  var p=location.pathname;
+  if(p.replace(/\/+$/,'')==='/admin')return{type:'admin'};
+  var m=p.match(/^\/p\/([^\/]+)\/?$/);
+  if(m)return{type:'page',slug:decodeURIComponent(m[1])};
+  var m2=p.match(/^\/([0-9]{6})\/?$/);
+  if(m2)return{type:'short',code:m2[1]};
+  return{type:'home'};
+}
+function navigate(path,replace){
+  if(location.pathname===path){onNav();return;}
+  if(replace)history.replaceState(null,'',path);else history.pushState(null,'',path);
+  onNav();
+}
+function onNav(){
+  route();
+  if(currentRoute().type!=='admin'){logEv('view',null,{page:curPage()});if(requested)beat(false).catch(fail);}
+}
 function frame(html,cls){var f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts allow-forms allow-popups');f.srcdoc=html;f.className=cls;return f;}
 function copyLink(text,b){
   var fb=function(){var i=h('input','inp');i.value=text;i.readOnly=true;i.style.width='240px';b.replaceWith(i);i.focus();i.select();};
@@ -121,11 +144,11 @@ function status(id){var d=decs[id];if(d&&d.status==='denied')return'denied';if(!
 function purge(ids){var now=Date.now(),ops=[];ids.forEach(function(i){ops.push({action:'set',collection:'decisions',id:i,data:{status:'denied',at:now}});ops.push({action:'delete',collection:'requests',id:i});ops.push({action:'delete',collection:'directives',id:i});});return db.batch(ops).catch(fail);}
 function decide(id,s){if(s==='denied'){var pp=purge([id]);logEv('deny',id);return pp;}var ref=db.doc('decisions/'+id),p=(s==null?ref.delete():ref.set({status:s,at:Date.now()})).catch(fail);logEv(s==='admitted'?'admit':s==='denied'?'deny':'reset',id);return p;}
 
-function curPage(){var x=location.hash;if(x.indexOf('#p-')===0)return x.slice(3);if(/^#[0-9]{6}$/.test(x)&&links[x.slice(1)])return links[x.slice(1)].page||'';return'';}
+function curPage(){var r=currentRoute();if(r.type==='page')return r.slug;if(r.type==='short'&&links[r.code])return links[r.code].page||'';return'';}
 function where(id){var r=reqs[id]||{},st=status(id);
   if(st==='ended'||st==='denied')return['—',''];
-  if(st==='waiting')return['Waiting room',r.page?'wants #p-'+r.page:''];
-  var p=r.page,out=p?[(pages[p]&&pages[p].title)||p,'#p-'+p]:['Home','Page list'],f=flowOf(id);
+  if(st==='waiting')return['Waiting room',r.page?'wants '+pagePath(r.page):''];
+  var p=r.page,out=p?[(pages[p]&&pages[p].title)||p,pagePath(p)]:['Home','Page list'],f=flowOf(id);
   if(f)out[1]=(f.wf.name||'Workflow')+' · step '+(f.step+1)+' of '+f.n;
   return out;}
 
@@ -149,11 +172,11 @@ function renderVisitor(){
   var st=myDec&&myDec.status;
   if(st==='admitted'){
     var target=curPage()||siteConfig.defaultPage;
-    if(target&&pages[target]){location.hash='#p-'+target;return;}
+    if(target&&pages[target]){navigate(pagePath(target));return;}
     clear();app.className='narrow';var c=h('div','card');c.appendChild(h('div','lbl','Access granted'));c.appendChild(h('h1',null,'Welcome in'));
     var ks=Object.keys(pages);
     if(!ks.length)c.appendChild(h('p',null,'No pages have been published yet.'));
-    else{c.appendChild(h('p',null,'Pick a page to open.'));ks.forEach(function(k){var a=h('a','id',pages[k].title||k);a.href='#p-'+k;a.style.padding='6px 0';a.style.color='var(--text)';a.style.maxWidth='none';c.appendChild(a);});}
+    else{c.appendChild(h('p',null,'Pick a page to open.'));ks.forEach(function(k){var a=h('a','id',pages[k].title||k);a.href=pagePath(k);a.onclick=function(e){e.preventDefault();navigate(pagePath(k));};a.style.padding='6px 0';a.style.color='var(--text)';a.style.maxWidth='none';c.appendChild(a);});}
     app.appendChild(c);return;
   }
   if(st==='denied'&&!isAdmin){kick();return;}
@@ -176,7 +199,7 @@ function renderLogin(){
     c.appendChild(h('p',null,'This account does not have admin access. Ask the page owner for Editor access, then reload.'));
   }
   app.appendChild(c);
-  var f=h('div','foot');var a=h('a',null,'Back');a.href='#';f.appendChild(a);app.appendChild(f);
+  var f=h('div','foot');var a=h('a',null,'Back');a.href=homePath();a.onclick=function(e){e.preventDefault();navigate(homePath());};f.appendChild(a);app.appendChild(f);
 }
 
 /* ---------- dashboard ---------- */
@@ -235,8 +258,8 @@ function matches(id){
   return[sid(id),pname(id),r.tz,r.type,r.browser,s,where(id)[0]].join(' ').toLowerCase().indexOf(q.toLowerCase())>=0;
 }
 function updateDash(){
-  if(authed&&location.hash==='#admin'&&view==='dash'){var ae=document.activeElement;if(ae&&(ae.tagName==='SELECT'||ae.tagName==='INPUT'))return;buildDashboard();return;}
-  if(!authed||location.hash!=='#admin'||!D.body)return;
+  if(authed&&currentRoute().type==='admin'&&view==='dash'){var ae=document.activeElement;if(ae&&(ae.tagName==='SELECT'||ae.tagName==='INPUT'))return;buildDashboard();return;}
+  if(!authed||currentRoute().type!=='admin'||!D.body)return;
   if(document.activeElement&&document.activeElement.classList&&document.activeElement.classList.contains('mv'))return;
   var ids=Object.keys(reqs);
   var nW=ids.filter(function(i){return!decs[i]&&live(i);}).length,nL=ids.filter(function(i){return status(i)==='live';}).length;
@@ -274,7 +297,7 @@ function subAdmin(){
   db.collection('decisions').onSnapshot(function(s){decs={};s.docs.forEach(function(d){decs[d.id]=d.data()||{};});updateDash();},fail);
   db.collection('directives').onSnapshot(function(s){dirs={};s.docs.forEach(function(d){dirs[d.id]=d.data()||{};});updateDash();},fail);
   db.collection('workflows').onSnapshot(function(s){wfs={};s.docs.forEach(function(d){wfs[d.id]=d.data()||{};});
-    if(authed&&location.hash==='#admin'&&view==='flows')buildFlows();else updateDash();},fail);
+    if(authed&&currentRoute().type==='admin'&&view==='flows')buildFlows();else updateDash();},fail);
   setInterval(sweep,2000);
   db.collection('events').orderBy('t','desc').limit(1500).onSnapshot(function(s){evs=s.docs.map(function(d){return d.data()||{};});updateDash();},fail);
   setInterval(updateDash,15000);
@@ -297,7 +320,7 @@ async function hashPw(pw,saltHex,iter){
 async function renderLogin(){
   clear();app.className='narrow';
   var c=h('div','card');c.appendChild(h('div','lbl','Admin'));
-  var bk=h('div','foot'),al=h('a',null,'Back');al.href='#';bk.appendChild(al);
+  var bk=h('div','foot'),al=h('a',null,'Back');al.href=homePath();al.onclick=function(e){e.preventDefault();navigate(homePath());};bk.appendChild(al);
   app.appendChild(c);app.appendChild(bk);
   var cfg;
   try{cfg=await user.adminStatus();}catch(e){c.appendChild(h('h1',null,'Backend unavailable'));c.appendChild(h('p',null,e.message||'Could not reach the Vercel API.'));return;}
@@ -418,12 +441,12 @@ function buildLinks(){
   ks.forEach(function(code){
     var lk=links[code],pg=pages[lk.page],row=h('tr'),c;
     c=h('td');var cx=h('input');cx.type='checkbox';cx.checked=!!lsx[code];cx.onchange=function(){if(cx.checked)lsx[code]=1;else delete lsx[code];upd();};c.appendChild(cx);row.appendChild(c);
-    c=h('td');c.appendChild(h('span','id','#'+code));c.appendChild(h('span','sub',lk.label||'Random link'));row.appendChild(c);
+    c=h('td');c.appendChild(h('span','id','/'+code));c.appendChild(h('span','sub',lk.label||'Random link'));row.appendChild(c);
     c=h('td');c.appendChild(h('span','id',pg?(pg.title||lk.page):'Missing page'));c.appendChild(h('span','sub',pg?(pg.access==='open'?'Open':'Approval required'):'Page was deleted'));row.appendChild(c);
     c=h('td');c.appendChild(h('span','id',ago(lk.created)));row.appendChild(c);
     c=h('td','end');
-    var cb=h('button','btn','Copy link');cb.onclick=function(){cb.disabled=true;copyLink(BASE+'#'+code,cb);};c.appendChild(cb);
-    var a=h('a','btn','Open');a.href=BASE+'#'+code;a.target='_blank';a.rel='noopener';c.appendChild(a);
+    var cb=h('button','btn','Copy link');cb.onclick=function(){cb.disabled=true;copyLink(BASE+'/'+code,cb);};c.appendChild(cb);
+    var a=h('a','btn','Open');a.href=BASE+'/'+code;a.target='_blank';a.rel='noopener';c.appendChild(a);
     var del=h('button','btn red','Delete');del.onclick=function(){
       if(del.dataset.arm!=='1'){del.dataset.arm='1';del.textContent='Confirm';setTimeout(function(){del.dataset.arm='';del.textContent='Delete';},3000);return;}
       del.disabled=true;db.doc('links/'+code).delete().catch(fail);};
@@ -535,7 +558,7 @@ function buildPages(){
   slugs.forEach(function(sl){
     var p=pages[sl],row=h('tr'),c;
     c=h('td');c.appendChild(h('span','id',p.title||sl));c.appendChild(h('span','sub',((p.html||'').length/1024).toFixed(1)+' KB'));row.appendChild(c);
-    c=h('td');c.appendChild(h('span','id','#p-'+sl));c.appendChild(h('span','sub','Shareable link'));row.appendChild(c);
+    c=h('td');c.appendChild(h('span','id',pagePath(sl)));c.appendChild(h('span','sub','Shareable link'));row.appendChild(c);
     c=h('td');c.appendChild(h('span','pill '+(p.access==='open'?'s-live':'s-denied'),p.access==='open'?'Open':'Approval'));row.appendChild(c);
     c=h('td');c.appendChild(h('span','id',ago(p.updated)));row.appendChild(c);
     c=h('td','end');
@@ -605,14 +628,14 @@ function renderPage(slug){
 }
 
 function route(){
-  var hs=location.hash;
-  if(!hs&&(!pagesLoaded||!configLoaded)){spin();return;}
-  if(!hs&&siteConfig.defaultPage&&pages[siteConfig.defaultPage]){location.hash='#p-'+siteConfig.defaultPage;return;}
-  if(hs==='#admin'){
+  var r=currentRoute();
+  if(r.type==='home'&&(!pagesLoaded||!configLoaded)){spin();return;}
+  if(r.type==='home'&&siteConfig.defaultPage&&pages[siteConfig.defaultPage]){navigate(pagePath(siteConfig.defaultPage),true);return;}
+  if(r.type==='admin'){
     if(authed&&isAdmin){subAdmin();if(view==='pages')buildPages();else if(view==='edit'&&ed)buildEditor();else if(view==='flows')buildFlows();else if(view==='fedit'&&fed)buildFlowEditor();else if(view==='dash')buildDashboard();else if(view==='links')buildLinks();else{view='sessions';buildDash();updateDash();}}
     else renderLogin();
-  }else if(hs.indexOf('#p-')===0)renderPage(hs.slice(3));
-  else if(/^#[0-9]{6}$/.test(hs))renderShort(hs.slice(1));
+  }else if(r.type==='page')renderPage(r.slug);
+  else if(r.type==='short')renderShort(r.code);
   else renderVisitor();
 }
 function apiCall(payload){
@@ -694,16 +717,15 @@ async function init(){
   try{db=makeDb();apiInit=await db.init();me=await user.me();isAdmin=await user.canEdit();}
   catch(e){console.error('Vercel backend initialization failed:',e);app.className='narrow';var c=h('div','card');c.appendChild(h('div','lbl','Vercel backend unavailable'));c.appendChild(h('h1',null,'Could not connect to the app backend'));c.appendChild(h('p',null,e.message||'The API could not initialize. Check that the Vercel Blob store is connected and redeploy.'));app.appendChild(c);return;}
   try{requested=localStorage.getItem('req')==='1';}catch(e){}
-  if(requested){startBeat();if(location.hash!=='#admin')beat(false).catch(fail);}
-  if(location.hash!=='#admin')logEv('view',null,{page:curPage()});
-  db.doc('decisions/'+me.id).onSnapshot(function(s){myDec=s.exists?s.data():null;if(myDec&&myDec.status==='denied'&&!isAdmin&&location.hash!=='#admin'){kick();return;}if(location.hash!=='#admin')route();},fail);
+  if(requested){startBeat();if(currentRoute().type!=='admin')beat(false).catch(fail);}
+  if(currentRoute().type!=='admin')logEv('view',null,{page:curPage()});
+  db.doc('decisions/'+me.id).onSnapshot(function(s){myDec=s.exists?s.data():null;if(myDec&&myDec.status==='denied'&&!isAdmin&&currentRoute().type!=='admin'){kick();return;}if(currentRoute().type!=='admin')route();},fail);
   var loadedAt=Date.now(),lastDir=0;
-  db.doc('directives/'+me.id).onSnapshot(function(sn){var d=sn.exists?sn.data():null;if(!d||!d.at||d.at<=lastDir)return;lastDir=d.at;if((isAdmin&&location.hash==='#admin')||d.at<loadedAt-30000)return;var to=d.page?'#p-'+d.page:'#';if(location.hash!==to)location.hash=to;},fail);
-  db.collection('pages').onSnapshot(function(sn){pages={};sn.docs.forEach(function(d){pages[d.id]=d.data()||{};});pagesLoaded=true;if(location.hash==='#admin'){if(authed&&isAdmin&&view==='pages')buildPages();else if(authed&&isAdmin&&view==='dash')buildDashboard();}else route();},fail);
-  db.doc('settings/site').onSnapshot(function(sn){siteConfig=sn.exists?(sn.data()||{defaultPage:''}):{defaultPage:''};configLoaded=true;if(location.hash==='#admin'){if(authed&&isAdmin&&view==='dash')buildDashboard();}else route();},fail);
-  db.collection('links').onSnapshot(function(sn){links={};sn.docs.forEach(function(d){links[d.id]=d.data()||{};});linksLoaded=true;if(location.hash==='#admin'){if(authed&&isAdmin&&view==='links')buildLinks();}else route();},fail);
-  window.addEventListener('hashchange',route);
-  window.addEventListener('hashchange',function(){if(location.hash!=='#admin'){logEv('view',null,{page:curPage()});if(requested)beat(false).catch(fail);}});
+  db.doc('directives/'+me.id).onSnapshot(function(sn){var d=sn.exists?sn.data():null;if(!d||!d.at||d.at<=lastDir)return;lastDir=d.at;if((isAdmin&&currentRoute().type==='admin')||d.at<loadedAt-30000)return;var to=d.page?pagePath(d.page):homePath();if(location.pathname!==to)navigate(to);},fail);
+  db.collection('pages').onSnapshot(function(sn){pages={};sn.docs.forEach(function(d){pages[d.id]=d.data()||{};});pagesLoaded=true;if(currentRoute().type==='admin'){if(authed&&isAdmin&&view==='pages')buildPages();else if(authed&&isAdmin&&view==='dash')buildDashboard();}else route();},fail);
+  db.doc('settings/site').onSnapshot(function(sn){siteConfig=sn.exists?(sn.data()||{defaultPage:''}):{defaultPage:''};configLoaded=true;if(currentRoute().type==='admin'){if(authed&&isAdmin&&view==='dash')buildDashboard();}else route();},fail);
+  db.collection('links').onSnapshot(function(sn){links={};sn.docs.forEach(function(d){links[d.id]=d.data()||{};});linksLoaded=true;if(currentRoute().type==='admin'){if(authed&&isAdmin&&view==='links')buildLinks();}else route();},fail);
+  window.addEventListener('popstate',onNav);
   route();
 }
 init();
