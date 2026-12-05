@@ -1,7 +1,13 @@
 {
-  "functions": {
-    "api/db.js": {
-      "maxDuration": 10
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "frame-ancestors 'self' https://sites.google.com https://*.google.com https://*.googleusercontent.com"
+        }
+      ]
     }
-  }
+  ]
 }
