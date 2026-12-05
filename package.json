@@ -7,7 +7,7 @@
     "dev": "vercel dev"
   },
   "dependencies": {
-    "@vercel/blob": "^2.3.0"
+    "@vercel/blob": "^2.6.1"
   },
   "devDependencies": {
     "vercel": "^50.20.0"
