@@ -293,28 +293,22 @@ async function renderLogin(){
   var cfg;
   try{cfg=await user.adminStatus();}catch(e){c.appendChild(h('h1',null,'Backend unavailable'));c.appendChild(h('p',null,e.message||'Could not reach the Vercel API.'));return;}
   if(isAdmin){c.appendChild(h('h1',null,'Signed in'));c.appendChild(h('p',null,'Your admin session is active.'));c.appendChild(btn('Continue to dashboard','solid lg',function(){authed=true;route();}));return;}
-  c.appendChild(h('h1',null,cfg?'Sign in':'First-time setup'));
-  c.appendChild(h('p',null,cfg?'Enter your admin credentials.':'Create the admin account for this dashboard.'));
+  c.appendChild(h('h1',null,'Sign in'));
+  if(!cfg){c.appendChild(h('p',null,'Admin login is not configured. Add ACCESS_ADMIN_USERNAME and ACCESS_ADMIN_PASSWORD in Vercel Project Settings → Environment Variables, then redeploy.'));return;}
+  c.appendChild(h('p',null,'Enter the admin credentials configured for this deployment.'));
   var form=h('div');
   function fld(label,type,autocomplete){var f=h('div','field');f.appendChild(h('label',null,label));var i=h('input','inp');i.type=type;i.autocomplete=autocomplete||'off';f.appendChild(i);form.appendChild(f);return i;}
-  var setupKey=cfg?null:fld('Vercel setup key','password','off');
   var u=fld('Username','text','username');
-  var p=fld('Password','password',cfg?'current-password':'new-password');
-  var p2=cfg?null:fld('Confirm password','password','new-password');
-  var msg=h('div','err'),go=h('button','btn solid lg',cfg?'Sign in':'Create admin account');
+  var p=fld('Password','password','current-password');
+  var msg=h('div','err'),go=h('button','btn solid lg','Sign in');
   go.onclick=async function(){
-    msg.textContent='';var un=u.value.trim().toLowerCase(),pw=p.value;
-    if(un.length<3){msg.textContent='Username must be at least 3 characters.';return;}
-    if(pw.length<12){msg.textContent='Use a password with at least 12 characters.';return;}
-    if(!cfg&&pw!==p2.value){msg.textContent='Passwords do not match.';return;}
+    msg.textContent='';var un=u.value.trim(),pw=p.value;
+    if(!un||!pw){msg.textContent='Enter your username and password.';return;}
     go.disabled=true;
-    try{
-      if(cfg) await user.loginAdmin(un,pw);
-      else await user.setupAdmin(setupKey.value,un,pw);
-      isAdmin=true;authed=true;route();
-    }catch(e){msg.textContent=e.message||'Could not sign in. Try again.';go.disabled=false;}
+    try{await user.loginAdmin(un,pw);isAdmin=true;authed=true;route();}
+    catch(e){msg.textContent=e.message||'Could not sign in. Try again.';go.disabled=false;}
   };
-  [setupKey,u,p,p2].forEach(function(i){if(i)i.addEventListener('keydown',function(e){if(e.key==='Enter')go.click();});});
+  [u,p].forEach(function(i){i.addEventListener('keydown',function(e){if(e.key==='Enter')go.click();});});
   c.appendChild(form);c.appendChild(msg);c.appendChild(go);
 }
 
@@ -636,7 +630,6 @@ var apiInit=null,user={
   canEdit:async function(){if(!apiInit)apiInit=await db.init();return!!apiInit.admin;},
   profiles:async function(){return{};},
   adminStatus:async function(){if(!apiInit)apiInit=await db.init();return!!apiInit.adminConfigured;},
-  setupAdmin:async function(setupKey,username,password){await apiCall({action:'adminSetup',setupKey:setupKey,username:username,password:password});apiInit=null;apiInit=await db.init();},
   loginAdmin:async function(username,password){await apiCall({action:'adminLogin',username:username,password:password});apiInit=null;apiInit=await db.init();},
   logout:async function(){await apiCall({action:'logout'});apiInit=null;}
 };
